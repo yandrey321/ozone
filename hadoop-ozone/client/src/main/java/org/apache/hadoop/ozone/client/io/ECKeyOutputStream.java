@@ -65,6 +65,9 @@ public final class ECKeyOutputStream extends KeyOutputStream
   private OzoneClientConfig config;
   private ECChunkBuffers ecChunkBufferCache;
   private final BlockingQueue<ECChunkBuffers> ecStripeQueue;
+  // Stripes the flush thread has sent, reused for the next stripes instead of taking and returning d+p cells from
+  // the shared pool for every stripe.
+  private final BlockingQueue<ECChunkBuffers> freeStripes;
   private int chunkIndex;
   private int ecChunkSize;
   private final int numDataBlks;
@@ -110,6 +113,8 @@ public final class ECKeyOutputStream extends KeyOutputStream
         ecChunkSize, numDataBlks, numParityBlks, bufferPool);
     chunkIndex = 0;
     ecStripeQueue = new ArrayBlockingQueue<>(config.getEcStripeQueueSize());
+    // A stream uses at most the stripe being filled, the queued stripes and the stripe being sent.
+    freeStripes = new ArrayBlockingQueue<>(config.getEcStripeQueueSize() + 2);
 
     this.writeOffset = 0;
     this.encoder = CodecUtil.createRawEncoderWithFallback(
@@ -347,8 +352,7 @@ public final class ECKeyOutputStream extends KeyOutputStream
       if (chunkIndex == numDataBlks) {
         generateParityCells();
         addStripeToQueue(ecChunkBufferCache);
-        ecChunkBufferCache = new ECChunkBuffers(ecChunkSize,
-            numDataBlks, numParityBlks, bufferPool);
+        ecChunkBufferCache = nextStripe();
         chunkIndex = 0;
       }
     }
@@ -470,6 +474,8 @@ public final class ECKeyOutputStream extends KeyOutputStream
         if (ecChunkBufferCache.getFirstDataCell().position() > 0) {
           generateParityCells();
           addStripeToQueue(ecChunkBufferCache);
+          // now owned by the flush thread
+          ecChunkBufferCache = null;
         }
         // Send EOF mark to flush thread.
         addStripeToQueue(new EOFDummyStripe());
@@ -499,6 +505,7 @@ public final class ECKeyOutputStream extends KeyOutputStream
     } finally {
       closeCurrentStreamEntry();
       blockOutputStreamEntryPool.cleanup();
+      releaseStripeBuffers();
       // Release the encoder's native resources (e.g. ISA-L coder context)
       // that were allocated in the constructor.
       encoder.release();
@@ -538,7 +545,7 @@ public final class ECKeyOutputStream extends KeyOutputStream
           flushCheckpoint.set(((CheckpointDummyStripe) stripe).version);
         } else {
           flushStripeToDatanodes(stripe);
-          stripe.release();
+          recycle(stripe);
         }
         stripe = ecStripeQueue.take();
       }
@@ -547,6 +554,43 @@ public final class ECKeyOutputStream extends KeyOutputStream
       throw new IOException("Interrupted while polling stripe from queue", e);
     }
     return true;
+  }
+
+  private ECChunkBuffers nextStripe() {
+    final ECChunkBuffers stripe = freeStripes.poll();
+    return stripe != null ? stripe : new ECChunkBuffers(ecChunkSize, numDataBlks, numParityBlks, bufferPool);
+  }
+
+  /** Keeps a sent stripe for reuse. {@link #commitStripeWrite} has already cleared it. */
+  private void recycle(ECChunkBuffers stripe) {
+    if (!freeStripes.offer(stripe)) {
+      stripe.release();
+    }
+  }
+
+  /**
+   * Returns the cells of the stripes this stream no longer uses to the shared pool: the stripes kept for reuse, the
+   * stripe being filled unless it was handed to the flush thread and, once the flush thread has ended, the stripes it
+   * did not take. A stripe the flush thread failed on is left to the garbage collector, because its WriteChunk
+   * requests may still be using the cells, which {@link ECBlockOutputStream} sends without copying.
+   */
+  private void releaseStripeBuffers() {
+    if (ecChunkBufferCache != null) {
+      ecChunkBufferCache.release();
+      ecChunkBufferCache = null;
+    }
+    ECChunkBuffers stripe;
+    if (flushFuture.isDone()) {
+      while ((stripe = ecStripeQueue.poll()) != null) {
+        // the EOF and checkpoint markers have no buffers
+        if (stripe.getDataBuffers() != null) {
+          stripe.release();
+        }
+      }
+    }
+    while ((stripe = freeStripes.poll()) != null) {
+      stripe.release();
+    }
   }
 
   private void flushStripeToDatanodes(ECChunkBuffers stripe)

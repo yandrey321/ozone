@@ -18,6 +18,7 @@
 package org.apache.hadoop.ozone.client;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -35,7 +36,9 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.hadoop.conf.StorageUnit;
@@ -53,10 +56,12 @@ import org.apache.hadoop.hdds.scm.OzoneClientConfig;
 import org.apache.hadoop.hdds.scm.XceiverClientFactory;
 import org.apache.hadoop.hdds.scm.container.common.helpers.ContainerNotOpenException;
 import org.apache.hadoop.hdds.scm.pipeline.Pipeline;
+import org.apache.hadoop.io.ByteBufferPool;
 import org.apache.hadoop.ozone.OzoneConfigKeys;
 import org.apache.hadoop.ozone.OzoneConsts;
 import org.apache.hadoop.ozone.client.io.BlockOutputStreamEntry;
 import org.apache.hadoop.ozone.client.io.BlockStreamAccessor;
+import org.apache.hadoop.ozone.client.io.BoundedElasticByteBufferPool;
 import org.apache.hadoop.ozone.client.io.ECKeyOutputStream;
 import org.apache.hadoop.ozone.client.io.OzoneInputStream;
 import org.apache.hadoop.ozone.client.io.OzoneOutputStream;
@@ -101,6 +106,7 @@ public class TestOzoneECClient {
   private final RawErasureEncoder encoder =
       new RSRawErasureCoderFactory().createEncoder(
           new ECReplicationConfig(dataBlocks, parityBlocks));
+  private CountingByteBufferPool bufferPool;
 
   @BeforeEach
   public void init() throws IOException {
@@ -125,6 +131,12 @@ public class TestOzoneECClient {
       protected XceiverClientFactory createXceiverClientFactory(
           ServiceInfoEx serviceInfo) {
         return factoryStub;
+      }
+
+      @Override
+      protected ByteBufferPool createByteBufferPool(long maxPoolSize) {
+        bufferPool = new CountingByteBufferPool(new BoundedElasticByteBufferPool(maxPoolSize));
+        return bufferPool;
       }
     });
 
@@ -1132,6 +1144,132 @@ public class TestOzoneECClient {
     }
   }
 
+  @Test
+  public void testStripeBuffersAreReusedWithinStream() throws IOException {
+    // One block group holds the whole key, so each datanode stores one replica of it.
+    OzoneConfiguration con = createConfiguration();
+    con.setStorageSize(OzoneConfigKeys.OZONE_SCM_BLOCK_SIZE, 64, StorageUnit.KB);
+    close();
+    int clusterSize = dataBlocks + parityBlocks;
+    createNewClient(con, new MultiNodePipelineBlockAllocator(con, clusterSize, clusterSize));
+    // Ten full stripes, then a partial stripe filling one and a half cells: reused cells hold data of earlier
+    // stripes, so the padding of the partial stripe must still be zero for its parity to be right.
+    final int fullStripes = 10;
+    final byte[] data = new byte[fullStripes * inputSize + chunkSize + chunkSize / 2];
+    new Random(1).nextBytes(data);
+
+    final OzoneBucket bucket = writeInPieces(data);
+
+    assertThat(bufferPool.gets.get()).isLessThanOrEqualTo(maxStripesPerStream() * (dataBlocks + parityBlocks));
+    assertEquals(bufferPool.gets.get(), bufferPool.puts.get());
+
+    final int stripes = fullStripes + 1;
+    final ByteBuffer[] expectedReplicas = new ByteBuffer[dataBlocks + parityBlocks];
+    for (int i = 0; i < expectedReplicas.length; i++) {
+      expectedReplicas[i] = ByteBuffer.allocate(stripes * chunkSize);
+    }
+    for (int stripe = 0; stripe < stripes; stripe++) {
+      final ByteBuffer[] dataCells = new ByteBuffer[dataBlocks];
+      for (int i = 0; i < dataBlocks; i++) {
+        final int start = Math.min(stripe * inputSize + i * chunkSize, data.length);
+        final int end = Math.min(start + chunkSize, data.length);
+        expectedReplicas[i].put(data, start, end - start);
+        // the encoder reads full cells, so the cells after the end of the key are zero padded
+        dataCells[i] = ByteBuffer.wrap(Arrays.copyOfRange(data, start, start + chunkSize));
+      }
+      final ByteBuffer[] parityCells = new ByteBuffer[parityBlocks];
+      for (int i = 0; i < parityBlocks; i++) {
+        parityCells[i] = ByteBuffer.allocate(chunkSize);
+      }
+      encoder.encode(dataCells, parityCells);
+      for (int i = 0; i < parityBlocks; i++) {
+        expectedReplicas[dataBlocks + i].put(parityCells[i].array());
+      }
+    }
+    final Map<DatanodeDetails, MockDatanodeStorage> storages = factoryStub.getStorages();
+    final DatanodeDetails[] dnDetails = storages.keySet().toArray(new DatanodeDetails[0]);
+    Arrays.sort(dnDetails);
+    for (int i = 0; i < expectedReplicas.length; i++) {
+      final Map<?, ByteString> blocks = storages.get(dnDetails[i]).getAllBlockData();
+      assertEquals(1, blocks.size());
+      expectedReplicas[i].flip();
+      assertEquals(ByteString.copyFrom(expectedReplicas[i]), blocks.values().iterator().next(), "replica " + i);
+    }
+
+    try (OzoneInputStream is = bucket.readKey(keyName)) {
+      final byte[] read = new byte[data.length];
+      assertEquals(data.length, is.read(read));
+      assertArrayEquals(data, read);
+    }
+  }
+
+  @Test
+  public void testStripeBuffersAreReturnedOnCloseAtStripeBoundary() throws IOException {
+    final byte[] data = new byte[4 * inputSize];
+    new Random(2).nextBytes(data);
+
+    writeInPieces(data);
+
+    // the stripe set taken after the last full stripe is returned too
+    assertThat(bufferPool.gets.get()).isLessThanOrEqualTo(maxStripesPerStream() * (dataBlocks + parityBlocks));
+    assertEquals(bufferPool.gets.get(), bufferPool.puts.get());
+  }
+
+  @Test
+  public void testStripeBuffersAreReturnedOnFailure() throws Exception {
+    OzoneConfiguration con = createConfiguration();
+    int clusterSize = dataBlocks + parityBlocks;
+    close();
+    MultiNodePipelineBlockAllocator blkAllocator =
+        new MultiNodePipelineBlockAllocator(con, dataBlocks + parityBlocks, clusterSize);
+    createNewClient(con, blkAllocator);
+    store.createVolume(volumeName);
+    store.getVolume(volumeName).createBucket(bucketName);
+    OzoneBucket bucket = store.getVolume(volumeName).getBucket(bucketName);
+
+    // The mocked allocator cannot pick a new block group once every node is bad, so the flush thread fails.
+    assertThrows(IllegalStateException.class, () -> {
+      try (OzoneOutputStream out = bucket.createKey(keyName, 2 * inputSize,
+          new ECReplicationConfig(dataBlocks, parityBlocks, ECReplicationConfig.EcCodec.RS, chunkSize),
+          new HashMap<>())) {
+        for (int i = 0; i < dataBlocks; i++) {
+          out.write(inputChunks[i]);
+        }
+        waitForFlushingThreadToFinish((ECKeyOutputStream) out.getOutputStream());
+        List<DatanodeDetails> failedDNs = blkAllocator.getClusterDns().stream()
+            .map(DatanodeDetails::getFromProtoBuf).collect(Collectors.toList());
+        factoryStub.setFailedStorages(failedDNs);
+        for (int i = 0; i < dataBlocks; i++) {
+          out.write(inputChunks[i]);
+        }
+      }
+    });
+
+    // Only the cells of the stripe the flush thread failed on are not returned, because its WriteChunk requests may
+    // still be using them.
+    assertEquals(bufferPool.gets.get() - (dataBlocks + parityBlocks), bufferPool.puts.get());
+  }
+
+  /** The stripe being filled, the queued stripes and the stripe being sent. */
+  private int maxStripesPerStream() {
+    return conf.getObject(OzoneClientConfig.class).getEcStripeQueueSize() + 2;
+  }
+
+  /** Writes the data as one key, in pieces that do not line up with the cells. */
+  private OzoneBucket writeInPieces(byte[] data) throws IOException {
+    store.createVolume(volumeName);
+    store.getVolume(volumeName).createBucket(bucketName);
+    OzoneBucket bucket = store.getVolume(volumeName).getBucket(bucketName);
+    try (OzoneOutputStream out = bucket.createKey(keyName, data.length,
+        new ECReplicationConfig(dataBlocks, parityBlocks, ECReplicationConfig.EcCodec.RS, chunkSize),
+        new HashMap<>())) {
+      for (int off = 0; off < data.length; off += 700) {
+        out.write(data, off, Math.min(700, data.length - off));
+      }
+    }
+    return bucket;
+  }
+
   private OzoneBucket writeIntoECKey(byte[] data, String key,
       DefaultReplicationConfig defaultReplicationConfig) throws IOException {
     return writeIntoECKey(0, data.length, data, key, defaultReplicationConfig);
@@ -1205,6 +1343,29 @@ public class TestOzoneECClient {
     ecOut.insertFlushCheckpoint(checkpoint);
     GenericTestUtils.waitFor(() -> ecOut.getFlushCheckpoint() == checkpoint,
         100, 10000);
+  }
+
+  /** Counts the buffers taken from and returned to the client's shared pool. */
+  private static final class CountingByteBufferPool implements ByteBufferPool {
+    private final ByteBufferPool delegate;
+    private final AtomicInteger gets = new AtomicInteger();
+    private final AtomicInteger puts = new AtomicInteger();
+
+    CountingByteBufferPool(ByteBufferPool delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public ByteBuffer getBuffer(boolean direct, int length) {
+      gets.incrementAndGet();
+      return delegate.getBuffer(direct, length);
+    }
+
+    @Override
+    public void putBuffer(ByteBuffer buffer) {
+      puts.incrementAndGet();
+      delegate.putBuffer(buffer);
+    }
   }
 
   private static OzoneConfiguration createConfiguration() {

@@ -337,7 +337,7 @@ public class RpcClient implements ClientProtocol {
         OZONE_CLIENT_ELASTIC_BYTE_BUFFER_POOL_MAX_SIZE,
         OZONE_CLIENT_ELASTIC_BYTE_BUFFER_POOL_MAX_SIZE_DEFAULT,
         StorageUnit.GB);
-    this.byteBufferPool = new BoundedElasticByteBufferPool(maxPoolSize);
+    this.byteBufferPool = createByteBufferPool(maxPoolSize);
     this.blockInputStreamFactory = BlockInputStreamFactoryImpl
         .getInstance(byteBufferPool, ecReconstructExecutor);
     this.clientMetricsHandle = ContainerClientMetrics.acquireHandle();
@@ -413,6 +413,11 @@ public class RpcClient implements ClientProtocol {
   protected OmTransport createOmTransport(String omServiceId)
       throws IOException {
     return OmTransportFactory.create(conf, ugi, omServiceId);
+  }
+
+  @VisibleForTesting
+  protected ByteBufferPool createByteBufferPool(long maxPoolSize) {
+    return new BoundedElasticByteBufferPool(maxPoolSize);
   }
 
   @Override
