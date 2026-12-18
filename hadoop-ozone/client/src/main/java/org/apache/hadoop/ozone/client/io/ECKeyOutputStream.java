@@ -352,6 +352,8 @@ public final class ECKeyOutputStream extends KeyOutputStream
       if (chunkIndex == numDataBlks) {
         generateParityCells();
         addStripeToQueue(ecChunkBufferCache);
+        // now owned by the flush thread, so close() must not release it if taking the next stripe fails
+        ecChunkBufferCache = null;
         ecChunkBufferCache = nextStripe();
         chunkIndex = 0;
       }
@@ -471,7 +473,7 @@ public final class ECKeyOutputStream extends KeyOutputStream
     try {
       if (!closing) {
         // If stripe buffer is not empty, encode and flush the stripe.
-        if (ecChunkBufferCache.getFirstDataCell().position() > 0) {
+        if (ecChunkBufferCache != null && ecChunkBufferCache.getFirstDataCell().position() > 0) {
           generateParityCells();
           addStripeToQueue(ecChunkBufferCache);
           // now owned by the flush thread

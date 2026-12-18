@@ -1356,6 +1356,36 @@ public class TestOzoneECClient {
     assertEquals(bufferPool.gets.get() - (dataBlocks + parityBlocks), bufferPool.puts.get());
   }
 
+  @Test
+  public void testQueuedStripeIsNotReturnedWhenTakingNextStripeFails() throws Exception {
+    OzoneConfiguration con = createConfiguration();
+    int clusterSize = dataBlocks + parityBlocks;
+    close();
+    MultiNodePipelineBlockAllocator blkAllocator =
+        new MultiNodePipelineBlockAllocator(con, dataBlocks + parityBlocks, clusterSize);
+    createNewClient(con, blkAllocator);
+    store.createVolume(volumeName);
+    store.getVolume(volumeName).createBucket(bucketName);
+    OzoneBucket bucket = store.getVolume(volumeName).getBucket(bucketName);
+    OzoneOutputStream out = bucket.createKey(keyName, 2 * inputSize,
+        new ECReplicationConfig(dataBlocks, parityBlocks, ECReplicationConfig.EcCodec.RS, chunkSize), new HashMap<>());
+    // The flush thread fails on the first stripe, so that stripe is never kept for reuse and the next one is taken
+    // from the pool, which fails.
+    factoryStub.setFailedStorages(blkAllocator.getClusterDns().stream()
+        .map(DatanodeDetails::getFromProtoBuf).collect(Collectors.toList()));
+    bufferPool.failNextGet = true;
+    for (int i = 0; i < dataBlocks - 1; i++) {
+      out.write(inputChunks[i]);
+    }
+    assertThrows(OutOfMemoryError.class, () -> out.write(inputChunks[dataBlocks - 1]));
+    // The mocked allocator cannot pick a new block group once every node is bad.
+    assertThrows(IllegalStateException.class, out::close);
+
+    // The cells of the stripe the flush thread failed on are not returned, because its WriteChunk requests may still
+    // be using them.
+    assertEquals(0, bufferPool.puts.get());
+  }
+
   /** The stripe being filled, the queued stripes and the stripe being sent. */
   private int maxStripesPerStream() {
     return conf.getObject(OzoneClientConfig.class).getEcStripeQueueSize() + 2;
@@ -1451,11 +1481,12 @@ public class TestOzoneECClient {
         100, 10000);
   }
 
-  /** Counts the buffers taken from and returned to the client's shared pool. */
+  /** Counts the buffers taken from and returned to the client's shared pool, and can fail the next take. */
   private static final class CountingByteBufferPool implements ByteBufferPool {
     private final ByteBufferPool delegate;
     private final AtomicInteger gets = new AtomicInteger();
     private final AtomicInteger puts = new AtomicInteger();
+    private volatile boolean failNextGet;
 
     CountingByteBufferPool(ByteBufferPool delegate) {
       this.delegate = delegate;
@@ -1463,6 +1494,10 @@ public class TestOzoneECClient {
 
     @Override
     public ByteBuffer getBuffer(boolean direct, int length) {
+      if (failNextGet) {
+        failNextGet = false;
+        throw new OutOfMemoryError("injected");
+      }
       gets.incrementAndGet();
       return delegate.getBuffer(direct, length);
     }
